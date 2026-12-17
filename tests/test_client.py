@@ -8,12 +8,6 @@ from pydantic import ValidationError
 from afanasy_mcp.client import MAX_BODY, AfanasyClient, AfanasyError, Settings
 
 
-@pytest.fixture(autouse=True)
-def clear_settings(monkeypatch):
-    for name in ("HOST", "PORT", "TIMEOUT", "READ_ONLY"):
-        monkeypatch.delenv(f"AFANASY_{name}", raising=False)
-
-
 def test_settings(monkeypatch):
     assert Settings().model_dump() == {
         "host": "127.0.0.1",

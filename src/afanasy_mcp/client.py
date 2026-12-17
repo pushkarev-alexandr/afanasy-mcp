@@ -104,3 +104,40 @@ class AfanasyClient:
         if len(jobs) != 1 or jobs[0].get("id") != job_id:
             raise AfanasyError(f"Job {job_id} not found")
         return jobs[0]
+
+    async def user(self, user_id: int | None, user: str | None) -> Record:
+        if (user_id is None) == (user is None):
+            raise AfanasyError("Provide exactly one of user_id or user")
+        if user_id is not None:
+            rows = await self.rows("users", ids=[user_id])
+            matches = [row for row in rows if row.get("id") == user_id]
+        else:
+            rows = await self.rows("users")
+            matches = [row for row in rows if row.get("name") == user]
+        if not matches:
+            raise AfanasyError(f"User {user_id if user_id is not None else user} not found")
+        if len(matches) > 1:
+            raise AfanasyError("Ambiguous user. Specify a unique user_id.")
+        return matches[0]
+
+    async def resolve_user_id(self, user_id: int | None, user: str | None) -> int:
+        if user_id is not None and user is None:
+            return user_id
+        return (await self.user(user_id, user))["id"]
+
+    async def user_job_ids(self, user_id: int) -> list[int]:
+        data = await self.get("users", ids=[user_id], mode="jobs_order")
+        # UserAf::writeJobdsOrder returns parallel arrays with one job list per user.
+        events = data.get("events")
+        order = events.get("jobs_order") if isinstance(events, dict) else None
+        if not isinstance(order, dict) or order.get("uids") != [user_id]:
+            raise AfanasyError(f"Missing job order for user {user_id}")
+        groups = order.get("jids")
+        if (
+            not isinstance(groups, list)
+            or len(groups) != 1
+            or not isinstance(groups[0], list)
+            or not all(type(jid) is int and jid > 0 for jid in groups[0])
+        ):
+            raise AfanasyError("Invalid job IDs in Afanasy job order")
+        return groups[0]

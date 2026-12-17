@@ -1,6 +1,6 @@
 """Read-only Afanasy tools served over MCP stdio."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -15,6 +15,18 @@ BranchPath = Annotated[
 ]
 Index = Annotated[int, Field(ge=0, le=2**31 - 1)]
 Limit = Annotated[int, Field(ge=1, le=100)]
+UserName = Annotated[str, Field(min_length=1, description="Exact Afanasy username")]
+UserSort = Literal[
+    "name",
+    "id",
+    "priority",
+    "time_activity",
+    "time_register",
+    "jobs_num",
+    "running_jobs_num",
+    "running_tasks_num",
+    "running_capacity_total",
+]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 
 
@@ -29,14 +41,16 @@ def create_server(client: AfanasyClient) -> FastMCP:
 
     @mcp.tool(annotations=READ)
     async def get_farm_status() -> Record:
-        """Count jobs, renders, tasks and branches. Idle includes paused and NIMBY hosts.
+        """Count jobs, renders, tasks, branches and users. Idle includes paused and NIMBY hosts.
 
         State flags overlap. by_branch groups jobs by their direct path, excluding descendants.
+        by_user shows each owner's share of running tasks and currently used capacity.
         """
         jobs = await client.rows("jobs")
         renders = await client.rows("renders")
         branches = await client.rows("branches")
-        return views.farm_status(jobs, renders, branches)
+        users = await client.rows("users")
+        return views.farm_status(jobs, renders, branches, users)
 
     @mcp.tool(annotations=READ)
     async def list_branches(
@@ -290,21 +304,91 @@ def create_server(client: AfanasyClient) -> FastMCP:
     @mcp.tool(annotations=READ)
     async def list_users(
         name: str | None = None,
+        host_name: str | None = None,
+        active: bool | None = None,
+        paused: bool | None = None,
+        has_jobs: bool | None = None,
+        service: str | None = None,
+        min_priority: Annotated[int, Field(ge=0, le=255)] | None = None,
+        active_since: Annotated[int, Field(ge=0)] | None = None,
+        sort_by: UserSort | None = None,
+        descending: bool = False,
         offset: Index = 0,
         limit: Limit = 25,
     ) -> Record:
-        """List Afanasy users, activity, limits and job counts by name substring."""
+        """Filter and sort users before pagination. Name and host_name match substrings.
+
+        Active means running tasks now. has_jobs includes completed jobs. service matches
+        an exact running service. active_since filters last activity by Unix timestamp.
+        Default order follows Afanasy. Set descending=true for the largest values first.
+        """
         users = await client.rows("users")
-        rows = (
-            views.select(
-                u,
-                "id name priority paused jobs_num running_jobs_num running_tasks_num "
-                "running_services max_running_tasks max_running_tasks_per_host time_activity",
-            )
+        rows = [
+            views.user_summary(u)
             for u in users
             if views.matches_name(u["name"], name)
-        )
+            and views.matches_name(u.get("host_name", ""), host_name)
+            and (active is None or (u.get("running_tasks_num", 0) > 0) == active)
+            and (paused is None or u.get("paused", False) == paused)
+            and (has_jobs is None or (u.get("jobs_num", 0) > 0) == has_jobs)
+            and (service is None or u.get("running_services", {}).get(service, 0) > 0)
+            and (min_priority is None or u.get("priority", 0) >= min_priority)
+            and (active_since is None or u.get("time_activity", 0) >= active_since)
+        ]
+        if sort_by == "name":
+            rows.sort(key=lambda u: u["name"].casefold(), reverse=descending)
+        elif sort_by:
+            rows.sort(key=lambda u: u.get(sort_by, 0), reverse=descending)
+        elif descending:
+            rows.reverse()
         return views.page("users", rows, offset, limit)
+
+    @mcp.tool(annotations=READ)
+    async def get_user(user_id: NodeId | None = None, user: UserName | None = None) -> Record:
+        """Get activity, host and pool rules, scheduling, retry and job retention settings.
+
+        Supply exactly one of user_id or the case-sensitive username in user.
+        """
+        return views.user_details(await client.user(user_id, user))
+
+    @mcp.tool(annotations=READ)
+    async def get_user_log(
+        user_id: NodeId | None = None,
+        user: UserName | None = None,
+        offset: Index = 0,
+        limit: Limit = 50,
+    ) -> Record:
+        """Read user history, newest first. Supply exactly one of user_id or exact username."""
+        uid = await client.resolve_user_id(user_id, user)
+        data = await client.get("users", ids=[uid], mode="log")
+        return {"user_id": uid, **views.log_entries(data, offset, limit)}
+
+    @mcp.tool(annotations=READ)
+    async def get_user_jobs_order(
+        user_id: NodeId | None = None,
+        user: UserName | None = None,
+        include_details: bool = True,
+        offset: Index = 0,
+        limit: Limit = 25,
+    ) -> Record:
+        """List jobs in Afanasy user order, including finished jobs. Positions start at 1.
+
+        Supply exactly one of user_id or exact username. Set include_details=false for IDs only.
+        Scheduler constraints can change which job starts next.
+        """
+        uid = await client.resolve_user_id(user_id, user)
+        ids = await client.user_job_ids(uid)
+        result = views.page("job_ids", ids, offset, limit)
+        page_ids = result["job_ids"]
+        if include_details:
+            # Afanasy interprets an empty ID list as a request for every job.
+            jobs = await client.rows("jobs", ids=page_ids) if page_ids else []
+            by_id = {j["id"]: views.job_summary(j) for j in jobs}
+            result["jobs"] = [
+                {"position": position, **by_id.get(jid, {"id": jid, "unavailable": True})}
+                for position, jid in enumerate(page_ids, start=offset + 1)
+            ]
+        return {"user_id": uid, **result}
 
     return mcp
 

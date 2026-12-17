@@ -1,30 +1,10 @@
-from unittest.mock import AsyncMock, call
+from unittest.mock import call
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
 from afanasy_mcp.client import AfanasyClient, Settings
 from afanasy_mcp.server import create_server
-
-
-@pytest.fixture
-def request_get(monkeypatch):
-    for name in ("HOST", "PORT", "TIMEOUT", "READ_ONLY"):
-        monkeypatch.delenv(f"AFANASY_{name}", raising=False)
-    mock = AsyncMock()
-    monkeypatch.setattr(AfanasyClient, "get", mock)
-    return mock
-
-
-@pytest.fixture
-def invoke(request_get):
-    api = create_server(AfanasyClient(Settings()))
-
-    async def run(tool, **kwargs):
-        _, data = await api.call_tool(tool, kwargs)
-        return data
-
-    return run
 
 
 @pytest.fixture
@@ -74,6 +54,9 @@ async def test_only_read_tools_registered(request_get, read_only):
         "get_render_resources",
         "list_pools",
         "list_users",
+        "get_user",
+        "get_user_log",
+        "get_user_jobs_order",
     }
     assert all(t.annotations.readOnlyHint and not t.annotations.destructiveHint for t in tools)
     request_get.assert_not_awaited()
@@ -84,6 +67,7 @@ async def test_status_counts_overlapping_flags(invoke, request_get, job):
         {"jobs": [job, {"state": " ERR OFF", "tasks_error": 3}, {}]},
         {"renders": [{"state": " ONL NBY"}, {"state": " ONL RUN"}, {"state": " OFF"}]},
         {"branches": []},
+        {"users": []},
     ]
     status = await invoke("get_farm_status")
     assert status["jobs"]["total"] == 3
@@ -134,6 +118,7 @@ async def test_farm_status_counts_jobs_once_per_direct_branch(invoke, request_ge
         },
         {"renders": []},
         {"branches": branches},
+        {"users": [{"name": "artist"}]},
     ]
     status = await invoke("get_farm_status")
     stats = status["branches"]
@@ -337,7 +322,7 @@ async def test_name_filters(invoke, request_get, collection):
     request_get.return_value = {collection: [{"name": "one"}, {"name": "two"}]}
     page = await invoke(f"list_{collection}", name="ON")
     request_get.assert_awaited_with(collection)
-    assert page[collection] == [{"name": "one"}]
+    assert [row["name"] for row in page[collection]] == ["one"]
 
 
 @pytest.mark.parametrize(

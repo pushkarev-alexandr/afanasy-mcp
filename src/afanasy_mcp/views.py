@@ -19,7 +19,7 @@ def matches_state(row: Record, state: str | None) -> bool:
     return state is None or state in row.get("state", "").split()
 
 
-def page(key: str, rows: Iterable[Record], offset: int, limit: int) -> Record:
+def page(key: str, rows: Iterable[Record | int], offset: int, limit: int) -> Record:
     items = []
     total = 0
     for row in rows:
@@ -50,22 +50,26 @@ def task_counts(jobs: list[Record]) -> Record:
     }
 
 
-def branch_stats(branches: list[Record], jobs: list[Record]) -> Record:
-    # Afanasy's branch counters include descendants. Group jobs by their own path
-    # so a task on /show/shot contributes to exactly one row in the farm overview.
-    direct = defaultdict(list)
+def workload_by(jobs: list[Record], field: str) -> dict[str, Record]:
+    # Use one jobs snapshot for all breakdowns. Branch counters include descendants
+    # and would count jobs twice if summed across the hierarchy.
+    groups = defaultdict(list)
     for job in jobs:
-        if job.get("branch"):
-            direct[job["branch"]].append(job)
+        if job.get(field):
+            groups[job[field]].append(job)
 
-    by_branch = {
-        path: {
+    return {
+        key: {
             "jobs": state_counts(group),
             "tasks": task_counts(group),
             "running_capacity_total": sum(j.get("running_capacity_total", 0) for j in group),
         }
-        for path, group in sorted(direct.items())
+        for key, group in sorted(groups.items())
     }
+
+
+def branch_stats(branches: list[Record], jobs: list[Record]) -> Record:
+    by_branch = workload_by(jobs, "branch")
     return {
         "total": len(branches),
         "paused": sum(bool(b.get("paused")) for b in branches),
@@ -75,7 +79,29 @@ def branch_stats(branches: list[Record], jobs: list[Record]) -> Record:
     }
 
 
-def farm_status(jobs: list[Record], renders: list[Record], branches: list[Record]) -> Record:
+def user_stats(users: list[Record], jobs: list[Record]) -> Record:
+    by_user = workload_by(jobs, "user_name")
+    tasks = sum(j.get("running_tasks_num", 0) for j in jobs)
+    capacity = sum(j.get("running_capacity_total", 0) for j in jobs)
+    for stats in by_user.values():
+        stats["task_share_pct"] = round(100 * stats["tasks"]["running"] / tasks, 2) if tasks else 0
+        stats["capacity_share_pct"] = (
+            round(100 * stats["running_capacity_total"] / capacity, 2) if capacity else 0
+        )
+    return {
+        "total": len(users),
+        "paused": sum(bool(u.get("paused")) for u in users),
+        "with_jobs": len(by_user),
+        "running": sum(stats["tasks"]["running"] > 0 for stats in by_user.values()),
+        "with_errors": sum("ERR" in stats["jobs"]["by_state"] for stats in by_user.values()),
+        "running_capacity_total": capacity,
+        "by_user": by_user,
+    }
+
+
+def farm_status(
+    jobs: list[Record], renders: list[Record], branches: list[Record], users: list[Record]
+) -> Record:
     return {
         "jobs": state_counts(jobs),
         "renders": state_counts(renders),
@@ -84,6 +110,36 @@ def farm_status(jobs: list[Record], renders: list[Record], branches: list[Record
         ),
         "tasks": task_counts(jobs),
         "branches": branch_stats(branches, jobs),
+        "users": user_stats(users, jobs),
+    }
+
+
+def user_summary(user: Record) -> Record:
+    return {
+        **select(
+            user,
+            "id name priority host_name max_running_tasks max_running_tasks_per_host "
+            "time_register time_activity",
+        ),
+        "paused": user.get("paused", False),
+        "jobs_num": user.get("jobs_num", 0),
+        "running_jobs_num": user.get("running_jobs_num", 0),
+        "running_tasks_num": user.get("running_tasks_num", 0),
+        "running_capacity_total": user.get("running_capacity_total", 0),
+        "running_services": user.get("running_services", {}),
+    }
+
+
+def user_details(user: Record) -> Record:
+    return {
+        **user_summary(user),
+        **select(
+            user,
+            "annotation locked hidden max_tasks_per_second hosts_mask hosts_mask_exclude "
+            "hosts_mask_type need_os need_properties need_power need_memory need_hdd pools "
+            "solve_method solve_need errors_retries errors_avoid_host errors_task_same_host "
+            "errors_forgive_time jobs_life_time",
+        ),
     }
 
 

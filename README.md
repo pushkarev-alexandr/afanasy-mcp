@@ -54,7 +54,7 @@ uv run --locked --env-file .env afanasy-mcp
 
 | Tool | Result |
 | --- | --- |
-| `get_farm_status` | Job and render node counts by state, task counts, and a breakdown of workload by branch |
+| `get_farm_status` | Job and render node counts by state, task counts, and workload by branch and user |
 | `list_branches` | Branch paths, parents, priorities, and subtree counters, filtered by `name`, `parent`, and `paused` |
 | `get_branch` | Scheduling settings, limits, capacity, children, active jobs, and users by `branch_id` or `branch` path |
 | `get_branch_log` | Branch log entries by `branch_id` or `branch` path, newest first |
@@ -66,7 +66,39 @@ uv run --locked --env-file .env afanasy-mcp
 | `list_renders` | Render nodes and their tasks, filtered by `name`, `pool`, and `state` |
 | `get_render_resources` | CPU, RAM, GPU, disk, and network metrics by `render_id` or `name`. Offline nodes return `null` for `host_resources`. |
 | `list_pools` | Pool hierarchy, limits, and usage, filtered by `name` |
-| `list_users` | Afanasy users, activity, and limits, filtered by `name` |
+| `list_users` | Filtered and sorted users with job counts, running tasks, services, capacity, and limits |
+| `get_user` | User activity, workstation, host and pool rules, scheduling, retries, and job retention |
+| `get_user_log` | User log entries, newest first |
+| `get_user_jobs_order` | Job IDs and summaries in the user's Afanasy order |
+
+### Monitor users
+
+For `get_user`, `get_user_log`, and `get_user_jobs_order`, supply either a numeric `user_id` or an exact, case-sensitive username in `user`. Use `list_users` for partial matches.
+
+| Example | Result |
+| --- | --- |
+| `list_users(active=True, sort_by="running_capacity_total", descending=True)` | Users running tasks, ranked by capacity in use |
+| `list_users(service="nuke", min_priority=50)` | Users running Nuke tasks with a user priority of at least 50 |
+| `list_users(has_jobs=True, active=False)` | Users with jobs on the farm and no running tasks |
+| `get_user(user="artist")` | Settings and current workload for `artist` |
+| `get_user_log(user_id=7, limit=10)` | The ten most recent log entries for user 7 |
+| `get_user_jobs_order(user="artist", include_details=False)` | A page of job IDs in Afanasy order |
+
+`list_users` combines all supplied filters before sorting and pagination.
+
+- `name` and `host_name` match substrings without regard to case. The host is the user's workstation.
+- `active` checks whether tasks are running now. `active_since` sets an inclusive lower bound on the last activity timestamp in Unix seconds.
+- `paused` checks the user's pause flag. `has_jobs` includes completed jobs still on the farm. `service` matches an exact running service name.
+- `min_priority` accepts values from 0 to 255. `sort_by` accepts `name`, `id`, `priority`, `time_activity`, `time_register`, `jobs_num`, `running_jobs_num`, `running_tasks_num`, or `running_capacity_total`. The default preserves Afanasy's order. Set `descending=True` to reverse the order.
+
+**Job order.** `get_user_jobs_order` includes finished jobs. By default it returns `job_ids` and a matching `jobs` list with positions starting at 1. Scheduling rules and resource limits can affect which job runs next. Use `list_jobs(user="artist", state="RUN")` to see what is running now.
+
+**Workload shares.** The `users` section of `get_farm_status` counts all registered users, paused users, users with jobs, users running tasks, and users with jobs in the `ERR` state. The `users.by_user` map covers users with jobs and reports job states, task counts, and capacity in use.
+
+- `task_share_pct` is the user's percentage of all running tasks.
+- `capacity_share_pct` is the user's percentage of the total Afanasy capacity currently in use. A user can have a 100% share even when many machines are idle.
+
+Both percentages use the same job snapshot. Each defaults to zero when its denominator is zero.
 
 ### Explore branches
 
