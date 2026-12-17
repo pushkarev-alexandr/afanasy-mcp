@@ -9,7 +9,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Record = dict[str, Any]
-Collection = Literal["jobs", "renders", "pools", "users"]
+Collection = Literal["jobs", "renders", "pools", "users", "branches"]
 # CGRU libafanasy/msg.cpp: Msg::SizeBufferLimit minus Msg::SizeHeader.
 MAX_BODY = (1 << 26) - 12
 

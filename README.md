@@ -54,8 +54,11 @@ uv run --locked --env-file .env afanasy-mcp
 
 | Tool | Result |
 | --- | --- |
-| `get_farm_status` | Job and render node counts by state, plus counts of ready, running, and failed tasks |
-| `list_jobs` | Jobs, newest first, filtered by `user`, `name`, `state`, and `service` |
+| `get_farm_status` | Job and render node counts by state, task counts, and a breakdown of workload by branch |
+| `list_branches` | Branch paths, parents, priorities, and subtree counters, filtered by `name`, `parent`, and `paused` |
+| `get_branch` | Scheduling settings, limits, capacity, children, active jobs, and users by `branch_id` or `branch` path |
+| `get_branch_log` | Branch log entries by `branch_id` or `branch` path, newest first |
+| `list_jobs` | Jobs and their branch paths, newest first, filtered by `user`, `name`, `state`, `service`, and `branch` |
 | `get_job` | Job settings, scheduling limits, blocks, and counters for a given `job_id` |
 | `get_job_progress` | Block and task states for a given `job_id`, with frame ranges for numeric blocks. Supports `block_id` and `state` filters. |
 | `get_job_log` | Job log entries for a given `job_id`, newest first |
@@ -64,6 +67,23 @@ uv run --locked --env-file .env afanasy-mcp
 | `get_render_resources` | CPU, RAM, GPU, disk, and network metrics by `render_id` or `name`. Offline nodes return `null` for `host_resources`. |
 | `list_pools` | Pool hierarchy, limits, and usage, filtered by `name` |
 | `list_users` | Afanasy users, activity, and limits, filtered by `name` |
+
+### Explore branches
+
+Branch names are absolute, case-sensitive paths. Use `/` for the root and omit trailing slashes elsewhere. For `get_branch` and `get_branch_log`, supply either a numeric `branch_id` or an exact `branch` path.
+
+| Example | Result |
+| --- | --- |
+| `list_branches(parent="/")` | Immediate children of the root, including empty branches |
+| `list_branches(name="fx", paused=True)` | Paused branches whose paths contain “fx”, ignoring case |
+| `get_branch(branch="/Show")` | Branch settings, parent path, immediate children and workload |
+| `get_branch_log(branch_id=2, limit=10)` | The ten most recent log entries for branch 2 |
+| `list_jobs(branch="/Show")` | Jobs assigned directly to `/Show` |
+| `list_jobs(branch="/Show", include_descendants=True, state="RUN")` | Running jobs in `/Show` and its descendants, including `/Show/FX` |
+
+**Branch counters** in `list_branches` and `get_branch` include all descendants. For example, a job in `/Show/FX` contributes to the counters for `/Show/FX`, `/Show`, and `/`. The `active_jobs` list contains unfinished jobs assigned directly to the selected branch. The `active_users` list contains users running tasks directly there. Capacity values use Afanasy scheduling units.
+
+**Farm totals** in `get_farm_status` count each job once. The `branches` section reports the total number of branches including the root, the number paused, and how many have running jobs or jobs with errors. Its `by_branch` map groups jobs, tasks, and running capacity by their direct path. Only paths with assigned jobs appear in this map.
 
 ### Filters and state flags
 

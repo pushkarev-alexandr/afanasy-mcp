@@ -1,6 +1,6 @@
 """Compact monitoring data for MCP. Keep commands and job environments out of results."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 from .client import AfanasyError, Record
@@ -42,25 +42,110 @@ def state_counts(rows: list[Record]) -> Record:
     return {"total": len(rows), "by_state": dict(flags)}
 
 
-def farm_status(jobs: list[Record], renders: list[Record]) -> Record:
+def task_counts(jobs: list[Record]) -> Record:
+    return {
+        "running": sum(j.get("running_tasks_num", 0) for j in jobs),
+        "ready": sum(j.get("tasks_ready", 0) for j in jobs),
+        "error": sum(j.get("tasks_error", 0) for j in jobs),
+    }
+
+
+def branch_stats(branches: list[Record], jobs: list[Record]) -> Record:
+    # Afanasy's branch counters include descendants. Group jobs by their own path
+    # so a task on /show/shot contributes to exactly one row in the farm overview.
+    direct = defaultdict(list)
+    for job in jobs:
+        if job.get("branch"):
+            direct[job["branch"]].append(job)
+
+    by_branch = {
+        path: {
+            "jobs": state_counts(group),
+            "tasks": task_counts(group),
+            "running_capacity_total": sum(j.get("running_capacity_total", 0) for j in group),
+        }
+        for path, group in sorted(direct.items())
+    }
+    return {
+        "total": len(branches),
+        "paused": sum(bool(b.get("paused")) for b in branches),
+        "running": sum("RUN" in stats["jobs"]["by_state"] for stats in by_branch.values()),
+        "with_errors": sum("ERR" in stats["jobs"]["by_state"] for stats in by_branch.values()),
+        "by_branch": by_branch,
+    }
+
+
+def farm_status(jobs: list[Record], renders: list[Record], branches: list[Record]) -> Record:
     return {
         "jobs": state_counts(jobs),
         "renders": state_counts(renders),
         "online_idle": sum(
             matches_state(r, "ONL") and not matches_state(r, "RUN") for r in renders
         ),
-        "tasks": {
-            "running": sum(j.get("running_tasks_num", 0) for j in jobs),
-            "ready": sum(j.get("tasks_ready", 0) for j in jobs),
-            "error": sum(j.get("tasks_error", 0) for j in jobs),
-        },
+        "tasks": task_counts(jobs),
+        "branches": branch_stats(branches, jobs),
     }
+
+
+def branch_summary(branch: Record) -> Record:
+    # CGRU omits zero counters and false flags from JSON.
+    counters = (
+        "branches_total",
+        "jobs_total",
+        "jobs_running",
+        "jobs_done",
+        "jobs_ready",
+        "jobs_error",
+        "tasks_ready",
+        "tasks_error",
+        "running_tasks_num",
+        "running_capacity_total",
+    )
+    return {
+        **select(branch, "id name parent priority max_running_tasks max_running_tasks_per_host"),
+        "paused": branch.get("paused", False),
+        **{key: branch.get(key, 0) for key in counters},
+    }
+
+
+def branch_details(branch: Record, branches: list[Record]) -> Record:
+    children = [select(b, "id name") for b in branches if b.get("parent") == branch["name"]]
+    return {
+        **branch_summary(branch),
+        **select(
+            branch,
+            "annotation time_creation time_empty solve_method solve_need max_tasks_per_second "
+            "hosts_mask hosts_mask_exclude hosts_mask_type need_os need_properties need_power "
+            "need_memory need_hdd pools running_services locked hidden",
+        ),
+        "create_childs": branch.get("create_childs", False),
+        "solve_jobs": branch.get("solve_jobs", False),
+        "children": sorted(children, key=lambda b: b["name"]),
+        "active_jobs": [
+            select(j, "id name user_name state running_tasks_num running_capacity_total")
+            for j in branch.get("active_jobs", [])
+        ],
+        "active_users": [
+            select(u, "id name running_tasks_num running_capacity_total")
+            for u in branch.get("active_users", [])
+        ],
+    }
+
+
+def log_entries(data: Record, offset: int, limit: int) -> Record:
+    message = data.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("list"), list):
+        raise AfanasyError("Missing log in Afanasy response")
+    lines = ({"text": line} for line in reversed(message["list"]))
+    return page("entries", lines, offset, limit)
 
 
 def job_summary(job: Record) -> Record:
     blocks = job.get("blocks", [])
     return {
-        **select(job, "id serial name user_name priority time_creation time_started time_done"),
+        **select(
+            job, "id serial name user_name branch priority time_creation time_started time_done"
+        ),
         "state": job.get("state", "").strip(),
         "services": sorted({b["service"] for b in blocks if b.get("service")}),
         "tasks_total": sum(b.get("tasks_num", 0) for b in blocks),
@@ -76,7 +161,7 @@ def job_details(job: Record) -> Record:
         **job_summary(job),
         **select(
             job,
-            "project department branch description annotation host_name pools time_wait "
+            "project department description annotation host_name pools time_wait "
             "max_running_tasks max_running_tasks_per_host hosts_mask hosts_mask_exclude "
             "depend_mask depend_mask_global need_os need_memory need_hdd",
         ),

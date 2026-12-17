@@ -62,6 +62,9 @@ async def test_only_read_tools_registered(request_get, read_only):
     tools = await api.list_tools()
     assert {t.name for t in tools} == {
         "get_farm_status",
+        "list_branches",
+        "get_branch",
+        "get_branch_log",
         "list_jobs",
         "get_job",
         "get_job_progress",
@@ -80,6 +83,7 @@ async def test_status_counts_overlapping_flags(invoke, request_get, job):
     request_get.side_effect = [
         {"jobs": [job, {"state": " ERR OFF", "tasks_error": 3}, {}]},
         {"renders": [{"state": " ONL NBY"}, {"state": " ONL RUN"}, {"state": " OFF"}]},
+        {"branches": []},
     ]
     status = await invoke("get_farm_status")
     assert status["jobs"]["total"] == 3
@@ -87,6 +91,131 @@ async def test_status_counts_overlapping_flags(invoke, request_get, job):
     assert status["renders"]["by_state"]["ONL"] == 2
     assert status["online_idle"] == 1
     assert status["tasks"] == {"running": 1, "ready": 1, "error": 3}
+    assert status["branches"]["total"] == 0
+    assert status["branches"]["by_branch"] == {}
+
+
+@pytest.fixture
+def branches():
+    return [
+        {"id": 4, "name": "/Show/FX/Fire", "parent": "/Show/FX", "paused": True},
+        {"id": 1, "name": "/", "parent": "", "branches_total": 4, "jobs_total": 2},
+        {
+            "id": 2,
+            "name": "/Show",
+            "parent": "/",
+            "priority": 90,
+            "jobs_total": 2,
+            "jobs_running": 1,
+            "branches_total": 2,
+            "running_tasks_num": 1,
+            "running_capacity_total": 500,
+            "max_running_tasks": 6,
+            "max_tasks_per_second": 2,
+            "solve_method": "solve_priority",
+            "solve_need": "solve_capacity",
+            "create_childs": True,
+            "active_users": [{"id": 7, "name": "artist", "running_tasks_num": 1}],
+            "active_jobs": [{"id": 8, "name": "Shot", "user_name": "artist", "state": " RUN"}],
+            "custom_data": "private",
+        },
+        {"id": 3, "name": "/Show/FX", "parent": "/Show", "jobs_total": 1, "jobs_error": 1},
+        {"id": 5, "name": "/show", "parent": "/"},
+    ]
+
+
+async def test_farm_status_counts_jobs_once_per_direct_branch(invoke, request_get, branches, job):
+    request_get.side_effect = [
+        {
+            "jobs": [
+                {**job, "branch": "/Show", "running_capacity_total": 500},
+                {"branch": "/Show/FX", "state": " ERR OFF", "tasks_error": 1},
+            ]
+        },
+        {"renders": []},
+        {"branches": branches},
+    ]
+    status = await invoke("get_farm_status")
+    stats = status["branches"]
+    assert stats["total"] == 5
+    assert stats["paused"] == stats["running"] == stats["with_errors"] == 1
+    groups = stats["by_branch"]
+    assert set(groups) == {"/Show", "/Show/FX"}
+    assert groups["/Show"]["jobs"]["total"] == 1
+    assert groups["/Show"]["running_capacity_total"] == 500
+    assert groups["/Show/FX"]["tasks"]["error"] == 1
+    for key, count in status["tasks"].items():
+        assert sum(group["tasks"][key] for group in groups.values()) == count
+
+
+async def test_list_branches_filters_and_pagination(invoke, request_get, branches):
+    request_get.return_value = {"branches": branches}
+    filters = dict(parent="/", name="SHOW", paused=False, limit=1)
+    page = await invoke("list_branches", **filters)
+    request_get.assert_awaited_once_with("branches")
+    assert page["total"] == 2 and page["branches"][0]["name"] == "/Show"
+    assert "active_jobs" not in page["branches"][0]
+    page = await invoke("list_branches", offset=page["next_offset"], **filters)
+    assert page["next_offset"] is None
+    empty = page["branches"][0]
+    assert empty["name"] == "/show" and empty["jobs_total"] == 0
+    assert not empty["paused"]
+    paused = await invoke("list_branches", paused=True)
+    assert [b["id"] for b in paused["branches"]] == [4]
+
+
+@pytest.mark.parametrize("selector", [{"branch": "/Show"}, {"branch_id": 2}])
+async def test_branch_details(invoke, request_get, branches, selector):
+    request_get.return_value = {"branches": branches}
+    detail = await invoke("get_branch", **selector)
+    request_get.assert_awaited_once_with("branches")
+    assert detail["parent"] == "/" and detail["branches_total"] == 2
+    assert detail["children"] == [{"id": 3, "name": "/Show/FX"}]
+    assert detail["priority"] == 90 and detail["max_running_tasks"] == 6
+    assert detail["solve_method"] == "solve_priority" and detail["create_childs"]
+    assert detail["solve_jobs"] is False
+    assert detail["running_capacity_total"] == 500
+    assert detail["active_users"][0]["name"] == "artist"
+    assert detail["active_jobs"][0]["id"] == 8
+    assert "private" not in str(detail)
+
+
+async def test_branch_log_by_path_and_id(invoke, request_get, branches):
+    log = {"message": {"type": "log", "name": "/show", "list": ["old", "new"]}}
+    request_get.side_effect = [{"branches": branches}, log, log]
+    page = await invoke("get_branch_log", branch="/show", limit=1)
+    assert page["branch_id"] == 5 and page["entries"] == [{"text": "new"}]
+    prior = await invoke("get_branch_log", branch_id=5, offset=page["next_offset"])
+    assert prior["entries"] == [{"text": "old"}] and prior["next_offset"] is None
+    assert request_get.await_args_list == [
+        call("branches"),
+        call("branches", ids=[5], mode="log"),
+        call("branches", ids=[5], mode="log"),
+    ]
+
+
+async def test_unknown_branch_and_invalid_log(invoke, request_get, branches):
+    request_get.return_value = {"branches": branches}
+    with pytest.raises(ToolError, match="not found"):
+        await invoke("get_branch", branch_id=100)
+    with pytest.raises(ToolError, match="not found"):
+        await invoke("get_branch_log", branch="/SHOW")
+    with pytest.raises(ToolError, match="Missing log"):
+        await invoke("get_branch_log", branch_id=1)
+
+
+async def test_job_branch_filter_respects_path_boundaries(invoke, request_get, job):
+    paths = ["/", "/Show", "/Show/FX/Fire", "/Show2", "/show"]
+    request_get.return_value = {
+        "jobs": [{**job, "id": i, "branch": path} for i, path in enumerate(paths, 1)]
+    }
+    direct = await invoke("list_jobs", branch="/Show")
+    assert [j["branch"] for j in direct["jobs"]] == ["/Show"]
+    tree = await invoke("list_jobs", branch="/Show", include_descendants=True, state="RUN")
+    assert [j["branch"] for j in tree["jobs"]] == ["/Show/FX/Fire", "/Show"]
+    root = await invoke("list_jobs", branch="/", include_descendants=True)
+    assert root["total"] == len(paths)
+    request_get.assert_awaited_with("jobs")
 
 
 async def test_job_filters_pagination_and_details(invoke, request_get, job):
@@ -215,6 +344,14 @@ async def test_name_filters(invoke, request_get, collection):
     ("name", "arguments"),
     [
         ("list_jobs", {"limit": 101}),
+        ("list_jobs", {"include_descendants": True}),
+        ("list_jobs", {"branch": "relative"}),
+        ("list_branches", {"parent": "//"}),
+        ("get_branch", {}),
+        ("get_branch", {"branch_id": 0}),
+        ("get_branch", {"branch_id": 2, "branch": "/Show"}),
+        ("get_branch_log", {}),
+        ("get_branch_log", {"branch_id": 2, "branch": "/Show"}),
         ("list_users", {"offset": -1}),
         ("get_job", {"job_id": 0}),
         ("get_job", {"job_id": 2**31}),
