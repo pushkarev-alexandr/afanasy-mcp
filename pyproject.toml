@@ -1,7 +1,7 @@
 [project]
 name = "afanasy-mcp"
 version = "0.1.0"
-description = "Read-only MCP tools for monitoring an Afanasy render farm"
+description = "MCP tools for Afanasy render farm monitoring and optional job control"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

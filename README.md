@@ -1,6 +1,6 @@
 # afanasy-mcp
 
-A read-only MCP server for monitoring an Afanasy render farm. It uses FastMCP from the Python MCP SDK to communicate with your MCP client over `stdio` and sends JSON `get` requests directly to Afanasy over TCP.
+An MCP server for monitoring an Afanasy render farm and optionally controlling your own jobs. It uses FastMCP from the Python MCP SDK, communicates with your MCP client over `stdio`, and sends JSON requests directly to Afanasy over TCP. The default configuration is read-only.
 
 The machine running the MCP server does not need CGRU installed. The message formats have been tested with CGRU 3.4.1.
 
@@ -40,7 +40,7 @@ The client starts the MCP server and communicates with it over standard input an
 | `AFANASY_HOST` | `127.0.0.1` | Afanasy server hostname or IP address |
 | `AFANASY_PORT` | `51000` | TCP port from 1 to 65535 |
 | `AFANASY_TIMEOUT` | `10` | Timeout per request in seconds. Positive fractional values are supported. |
-| `AFANASY_READ_ONLY` | `true` | Reserved for future management tools. This version only supports read operations, even when set to `false`. |
+| `AFANASY_READ_ONLY` | `true` | Set to `false` to enable controls for the local user's existing jobs. Accepts only `true` or `false` (case-insensitive). |
 
 The server reads settings from its process environment. When your MCP client launches the executable directly, set these variables in the client's `env` field.
 
@@ -50,7 +50,27 @@ To start the server manually, copy [`.env.example`](.env.example) to `.env`, set
 uv run --locked --env-file .env afanasy-mcp
 ```
 
-## Tools
+## Job control
+
+The default configuration exposes 16 monitoring tools. To enable the five controls below, set `"AFANASY_READ_ONLY": "false"` in the MCP client's `env` and restart the MCP process. These operations use Afanasy's standard JSON `action` requests. No Afanasy monitor registration or farm restart is required.
+
+| Tool | Effect |
+| --- | --- |
+| `pause_job` | Prevents new tasks from starting. Running tasks can finish. |
+| `stop_job` | Interrupts running tasks, returns them to the queue, and pauses the job. Completed tasks stay complete. |
+| `start_job` | Resumes scheduling a paused or stopped job, subject to dependencies and resource limits. |
+| `restart_job` | Resets all tasks, including completed tasks. If the job was paused, use `start_job` to resume it. |
+| `delete_job` | Permanently removes the job. Running tasks stop and Afanasy may execute configured post commands. |
+
+Each tool targets one existing job. Obtain `id` and `serial` from the same `list_jobs` or `get_job` result. For example, if the job has `id=42` and `serial=7310`, call `pause_job(job_id=42, serial=7310)`. The serial protects against stale IDs that Afanasy has reassigned.
+
+The MCP server identifies the current user from the OS account running the process. It lowercases the account name and compares it exactly with the job's `user_name`. A custom CGRU username that differs from this login will fail the check. Tools cannot override the owner. System job 1 and locked jobs are excluded.
+
+**Ownership checks run in the MCP process.** Run each instance under its user's own OS account. Immediately before sending an action, the client fetches the job again and checks its owner and serial. CGRU 3.4.1 applies the action by ID in a separate request. A change of ownership or ID reuse between these requests cannot be ruled out by the client alone.
+
+An `acknowledged` response means Afanasy processed the request. Stopping tasks and removing a job can take time. If a request times out, check the job state before deciding whether to retry. The client never retries an action automatically.
+
+## Monitoring tools
 
 | Tool | Result |
 | --- | --- |

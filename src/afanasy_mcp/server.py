@@ -1,4 +1,4 @@
-"""Read-only Afanasy tools served over MCP stdio."""
+"""Afanasy monitoring and optional job controls over MCP stdio."""
 
 from typing import Annotated, Literal
 
@@ -7,7 +7,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import views
-from .client import AfanasyClient, AfanasyError, Record, Settings
+from .client import AfanasyClient, AfanasyError, JobOperation, Record, Settings
 
 NodeId = Annotated[int, Field(ge=1, le=2**31 - 1)]
 BranchPath = Annotated[
@@ -28,6 +28,35 @@ UserSort = Literal[
     "running_capacity_total",
 ]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+JOB_CONTROLS: dict[JobOperation, str] = {
+    "pause": "Pause scheduling new tasks. Running tasks can finish.",
+    "stop": "Interrupt running tasks and pause the job. Completed tasks are preserved.",
+    "start": "Resume scheduling a paused or stopped job without resetting completed tasks.",
+    "restart": "Reset all tasks, including completed ones. A paused job stays paused.",
+    "delete": "Permanently remove this job. Running tasks stop and post commands may run.",
+}
+
+
+def register_job_control(mcp: FastMCP, client: AfanasyClient, operation: JobOperation) -> None:
+    # Bind the operation here so callers cannot supply arbitrary Afanasy actions.
+    @mcp.tool(
+        name=f"{operation}_job",
+        description=(
+            f"{JOB_CONTROLS[operation]} Only for the current OS user's own job. "
+            "Use id and serial from the same list_jobs or get_job result. "
+            "Check job state before retrying after a timeout."
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=operation in ("stop", "restart", "delete"),
+            idempotentHint=operation in ("pause", "start"),
+        ),
+    )
+    async def control(
+        job_id: Annotated[int, Field(strict=True, ge=2, le=2**31 - 1)],
+        serial: Annotated[int, Field(strict=True, gt=0)],
+    ) -> Record:
+        return await client.control_job(operation, job_id, serial)
 
 
 def create_server(client: AfanasyClient) -> FastMCP:
@@ -389,6 +418,10 @@ def create_server(client: AfanasyClient) -> FastMCP:
                 for position, jid in enumerate(page_ids, start=offset + 1)
             ]
         return {"user_id": uid, **result}
+
+    if client.settings.read_only is False:
+        for operation in JOB_CONTROLS:
+            register_job_control(mcp, client, operation)
 
     return mcp
 

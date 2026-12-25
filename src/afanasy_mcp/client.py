@@ -1,15 +1,18 @@
-"""Afanasy JSON over TCP. Each GET uses its own connection."""
+"""Afanasy JSON over TCP. Each request uses its own connection."""
 
 import asyncio
 import json
+import os
 import re
-from typing import Any, Literal
+import socket
+from typing import Any, Literal, get_args
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Record = dict[str, Any]
 Collection = Literal["jobs", "renders", "pools", "users", "branches"]
+JobOperation = Literal["pause", "stop", "start", "restart", "delete"]
 # CGRU libafanasy/msg.cpp: Msg::SizeBufferLimit minus Msg::SizeHeader.
 MAX_BODY = (1 << 26) - 12
 
@@ -20,11 +23,37 @@ class Settings(BaseSettings):
     host: str = Field(default="127.0.0.1", min_length=1)
     port: int = Field(default=51000, ge=1, le=65535)
     timeout: float = Field(default=10, gt=0, allow_inf_nan=False)
-    read_only: bool = True  # Reserved for write tools. This client only implements GET.
+    read_only: bool = True
+
+    @field_validator("read_only", mode="before")
+    @classmethod
+    def explicit_boolean(cls, value: Any) -> bool:
+        # Do not silently enable writes with aliases like "0", "no" or "off".
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        raise ValueError("AFANASY_READ_ONLY must be true or false")
 
 
 class AfanasyError(Exception):
     """An error that can be reported to a tool caller."""
+
+
+def current_user() -> str:
+    """Use the OS account, independent of user-supplied environment variables."""
+    try:
+        if os.name == "nt":
+            name = os.getlogin()
+        else:
+            import pwd
+
+            name = pwd.getpwuid(os.geteuid()).pw_name
+    except (OSError, KeyError) as exc:
+        raise AfanasyError("Cannot identify the local OS account") from exc
+    if not name.strip():
+        raise AfanasyError("Empty local OS account name")
+    return name.lower()  # CGRU submits jobs with a lowercase username.
 
 
 def decode_text(body: bytes) -> str:
@@ -71,25 +100,36 @@ class AfanasyClient:
         self.settings = settings
 
     async def get(self, collection: Collection, **params: Any) -> Record:
-        body = json.dumps({"get": {"type": collection, **params}}, separators=(",", ":")).encode()
-        request = f"AFANASY {len(body)} JSON".encode() + body
+        return await self._request({"get": {"type": collection, **params}})
+
+    async def _request(self, message: Record) -> Record:
         cfg = self.settings
+        if cfg.read_only is not False and message.keys() != {"get"}:
+            raise AfanasyError("Only GET requests are allowed in read-only mode")
+        body = json.dumps(message, separators=(",", ":")).encode()
+        request = f"AFANASY {len(body)} JSON".encode() + body
+        sent_action = False
         try:
             async with asyncio.timeout(cfg.timeout):
                 reader, writer = await asyncio.open_connection(cfg.host, cfg.port)
                 try:
                     writer.write(request)
+                    sent_action = "action" in message
                     await writer.drain()
                     return await read_response(reader)
                 finally:
                     writer.close()
                     await writer.wait_closed()
-        except TimeoutError as exc:
-            raise AfanasyError(f"Afanasy query timed out after {cfg.timeout:g}s") from exc
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            if sent_action:
+                raise AfanasyError(
+                    "Connection lost. Action outcome unknown. Check job state before retrying."
+                ) from exc
+            if isinstance(exc, TimeoutError):
+                raise AfanasyError(f"Afanasy query timed out after {cfg.timeout:g}s") from exc
+            if isinstance(exc, OSError):
+                raise AfanasyError(f"Cannot reach Afanasy at {cfg.host}:{cfg.port}: {exc}") from exc
             raise AfanasyError("Truncated or malformed Afanasy response") from exc
-        except OSError as exc:
-            raise AfanasyError(f"Cannot reach Afanasy at {cfg.host}:{cfg.port}: {exc}") from exc
 
     async def rows(self, collection: Collection, **params: Any) -> list[Record]:
         data = await self.get(collection, **params)
@@ -104,6 +144,50 @@ class AfanasyClient:
         if len(jobs) != 1 or jobs[0].get("id") != job_id:
             raise AfanasyError(f"Job {job_id} not found")
         return jobs[0]
+
+    async def control_job(self, operation: JobOperation, job_id: int, serial: int) -> Record:
+        if self.settings.read_only is not False:
+            raise AfanasyError("Job control requires AFANASY_READ_ONLY=false")
+        if operation not in get_args(JobOperation):
+            raise AfanasyError("Unsupported job operation")
+        # Afanasy reserves ID 1 for the system job.
+        if type(job_id) is not int or not 1 < job_id < 2**31:
+            raise AfanasyError("Invalid or reserved job ID")
+        if type(serial) is not int or serial <= 0:
+            raise AfanasyError("Invalid job serial")
+        owner = current_user()
+        host = socket.gethostname()
+        if not host:
+            raise AfanasyError("Cannot identify the local host")
+
+        # CGRU actions target reusable IDs only. Check a fresh snapshot immediately
+        # before the action and never retry it automatically on a transport error.
+        job = await self.job(job_id)
+        if job.get("user_name") != owner:
+            raise AfanasyError("Only jobs owned by the current OS user can be controlled")
+        if type(job.get("serial")) is not int or job["serial"] != serial:
+            raise AfanasyError("Job serial mismatch. Refresh the job before proceeding.")
+        if job.get("locked"):
+            raise AfanasyError("Job is locked")
+        action = {
+            "type": "jobs",
+            "ids": [job_id],
+            "user_name": owner,
+            "host_name": host,
+            "operation": {"type": operation},
+        }
+        response = await self._request({"action": action})
+        info = response.get("info")
+        if not isinstance(info, dict) or info.get("kind") not in ("log", "info"):
+            raise AfanasyError("Unknown action outcome. Check job state before retrying.")
+        return {
+            "job_id": job_id,
+            "serial": serial,
+            "user_name": owner,
+            "operation": operation,
+            "acknowledged": True,
+            "message": info.get("text"),
+        }
 
     async def user(self, user_id: int | None, user: str | None) -> Record:
         if (user_id is None) == (user is None):

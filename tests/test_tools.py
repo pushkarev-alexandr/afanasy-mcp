@@ -36,9 +36,8 @@ def job():
     }
 
 
-@pytest.mark.parametrize("read_only", [True, False])
-async def test_only_read_tools_registered(request_get, read_only):
-    api = create_server(AfanasyClient(Settings(read_only=read_only)))
+async def test_only_read_tools_registered_by_default(request_get):
+    api = create_server(AfanasyClient(Settings()))
     tools = await api.list_tools()
     assert {t.name for t in tools} == {
         "get_farm_status",
