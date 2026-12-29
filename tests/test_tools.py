@@ -48,6 +48,7 @@ async def test_only_read_tools_registered_by_default(request_get):
         "get_job",
         "get_job_progress",
         "get_job_log",
+        "get_error_hosts",
         "get_task_output",
         "list_renders",
         "get_render_resources",

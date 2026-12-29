@@ -12,7 +12,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Record = dict[str, Any]
 Collection = Literal["jobs", "renders", "pools", "users", "branches"]
-JobOperation = Literal["pause", "stop", "start", "restart", "delete"]
+JobOperation = Literal[
+    "pause",
+    "stop",
+    "start",
+    "restart",
+    "delete",
+    "restart_errors",
+    "restart_warnings",
+    "restart_running",
+    "restart_skipped",
+    "restart_done",
+    "restart_pause",
+    "reset_trying_next_tasks",
+    "reset_error_hosts",
+]
+TaskOperation = Literal["restart", "skip", "suspend", "continue", "done", "trynext"]
+RenderOperation = Literal["heal_sick", "eject_tasks", "eject_tasks_keep_my"]
 RenderMode = Literal["NIMBY", "nimby", "free"]
 # CGRU libafanasy/msg.cpp: Msg::SizeBufferLimit minus Msg::SizeHeader.
 MAX_BODY = (1 << 26) - 12
@@ -158,11 +174,9 @@ class AfanasyClient:
             raise AfanasyError(f"Job {job_id} not found")
         return jobs[0]
 
-    async def control_job(self, operation: JobOperation, job_id: int, serial: int) -> Record:
+    async def _job_target(self, job_id: int, serial: int) -> tuple[Record, Record]:
         if self.settings.read_only is not False:
             raise AfanasyError("Job control requires AFANASY_READ_ONLY=false")
-        if operation not in get_args(JobOperation):
-            raise AfanasyError("Unsupported job operation")
         # Afanasy reserves ID 1 for the system job.
         if type(job_id) is not int or not 1 < job_id < 2**31:
             raise AfanasyError("Invalid or reserved job ID")
@@ -182,22 +196,82 @@ class AfanasyClient:
             raise AfanasyError("Job serial mismatch. Refresh the job before proceeding.")
         if job.get("locked"):
             raise AfanasyError("Job is locked")
-        action = {
+        return job, {
             "type": "jobs",
             "ids": [job_id],
             "user_name": owner,
             "host_name": host,
-            "operation": {"type": operation},
         }
+
+    @staticmethod
+    def _block(job: Record, block_id: int) -> Record:
+        blocks = job.get("blocks")
+        if (
+            type(block_id) is not int
+            or not isinstance(blocks, list)
+            or not 0 <= block_id < len(blocks)
+        ):
+            raise AfanasyError("Invalid block index")
+        block = blocks[block_id]
+        if not isinstance(block, dict) or block.get("block_num", block_id) != block_id:
+            raise AfanasyError("Inconsistent block data")
+        return block
+
+    async def control_job(
+        self, operation: JobOperation, job_id: int, serial: int, *, block_id: int | None = None
+    ) -> Record:
+        if operation not in get_args(JobOperation):
+            raise AfanasyError("Unsupported job operation")
+        if block_id is not None and operation != "reset_error_hosts":
+            raise AfanasyError("Only reset_error_hosts supports a block target")
+        job, action = await self._job_target(job_id, serial)
+        if block_id is not None:
+            self._block(job, block_id)
+            action["block_ids"] = [block_id]
+        action["operation"] = {"type": operation}
+        return await self._send_job_action(job, action)
+
+    async def control_tasks(
+        self, operation: TaskOperation, job_id: int, serial: int, block_id: int, task_ids: list[int]
+    ) -> Record:
+        if operation not in get_args(TaskOperation):
+            raise AfanasyError("Unsupported task operation")
+        # Block::tasksOperation treats an empty selection as the entire block and
+        # processes valid IDs before reporting an invalid one. Validate all first.
+        if (
+            not isinstance(task_ids, list)
+            or not task_ids
+            or any(type(t) is not int or not 0 <= t < 2**31 for t in task_ids)
+        ):
+            raise AfanasyError("Provide a non-empty list of zero-based task IDs")
+        ids = task_ids.copy()
+        if len(set(ids)) != len(ids):
+            raise AfanasyError("Duplicate task IDs")
+        job, action = await self._job_target(job_id, serial)
+        count = self._block(job, block_id).get("tasks_num")
+        if type(count) is not int or max(ids) >= count:
+            raise AfanasyError("Invalid task index or missing block task count")
+        action["block_ids"] = [block_id]
+        action["operation"] = {"type": operation, "task_ids": ids}
+        if operation == "trynext":
+            action["operation"]["mode"] = "append"
+        return await self._send_job_action(job, action)
+
+    async def _send_job_action(self, job: Record, action: Record) -> Record:
         info = await self._send_action(action)
-        return {
-            "job_id": job_id,
-            "serial": serial,
-            "user_name": owner,
-            "operation": operation,
+        result = {
+            "job_id": job["id"],
+            "serial": job["serial"],
+            "user_name": action["user_name"],
+            "operation": action["operation"]["type"],
             "acknowledged": True,
             "message": info.get("text"),
         }
+        if "block_ids" in action:
+            result["block_id"] = action["block_ids"][0]
+        if "task_ids" in action["operation"]:
+            result["task_ids"] = action["operation"]["task_ids"]
+        return result
 
     async def _send_action(self, action: Record) -> Record:
         response = await self._request({"action": action})
@@ -222,6 +296,7 @@ class AfanasyClient:
         mode: RenderMode | None = None,
         user: str | None = None,
         paused: bool | None = None,
+        operation: RenderOperation | None = None,
     ) -> Record:
         if self.settings.read_only is not False:
             raise AfanasyError("Render control requires AFANASY_READ_ONLY=false")
@@ -249,7 +324,10 @@ class AfanasyClient:
             if type(paused) is not bool or params:
                 raise AfanasyError("Pause must be changed separately")
             params["paused"] = paused
-        if not params:
+        if operation is not None:
+            if params or operation not in get_args(RenderOperation):
+                raise AfanasyError("Invalid or combined render operation")
+        elif not params:
             raise AfanasyError("No render change requested")
 
         actor = current_user()
@@ -259,19 +337,21 @@ class AfanasyClient:
         render = await self._render(render_id, name)
         if render.get("locked"):
             raise AfanasyError("Render is locked")
-        info = await self._send_action(
-            {
-                "type": "renders",
-                "ids": [render_id],
-                "user_name": actor,
-                "host_name": host,
-                "params": params,
-            }
-        )
+        action: Record = {
+            "type": "renders",
+            "ids": [render_id],
+            "user_name": actor,
+            "host_name": host,
+        }
+        if operation is None:
+            action["params"] = params
+        else:
+            action["operation"] = {"type": operation}
+        info = await self._send_action(action)
         result = {
             "render_id": render_id,
             "name": name,
-            "requested": params,
+            "requested": params if operation is None else action["operation"],
             "acknowledged": True,
             "message": info.get("text"),
         }
@@ -282,17 +362,30 @@ class AfanasyClient:
         state = after["state"].strip()
         actual_mode = render_mode(after)
         actual_paused = "PAU" in state.split()
+        if operation == "heal_sick":
+            verified = "SIC" not in state.split()
+        elif operation in ("eject_tasks", "eject_tasks_keep_my"):
+            tasks = after.get("tasks", [])
+            verified = tasks == [] and "RUN" not in state.split()
+            if operation == "eject_tasks_keep_my":
+                result["kept_user"] = actor
+                if isinstance(tasks, list) and tasks:
+                    verified = all(
+                        isinstance(t, dict) and t.get("user_name") == actor for t in tasks
+                    )
+        else:
+            verified = (
+                (mode is None or actual_mode == mode)
+                and (user is None or after.get("user_name") == user)
+                and (paused is None or actual_paused == paused)
+            )
         return {
             **result,
             "state": state,
             "mode": actual_mode,
             "user_name": after.get("user_name"),
             "paused": actual_paused,
-            "verified": (
-                (mode is None or actual_mode == mode)
-                and (user is None or after.get("user_name") == user)
-                and (paused is None or actual_paused == paused)
-            ),
+            "verified": verified,
         }
 
     async def user(self, user_id: int | None, user: str | None) -> Record:

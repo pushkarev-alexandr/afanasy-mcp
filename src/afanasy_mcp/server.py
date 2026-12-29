@@ -14,10 +14,15 @@ from .client import (
     Record,
     RenderMode,
     Settings,
+    TaskOperation,
     render_mode,
 )
 
 NodeId = Annotated[int, Field(ge=1, le=2**31 - 1)]
+JobId = Annotated[int, Field(strict=True, ge=2, le=2**31 - 1)]
+Serial = Annotated[int, Field(strict=True, gt=0)]
+TaskIndex = Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)]
+TaskIds = Annotated[list[TaskIndex], Field(min_length=1)]
 RenderId = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
 RenderName = Annotated[str, Field(min_length=1, description="Exact name from list_renders")]
 BranchPath = Annotated[
@@ -38,19 +43,37 @@ UserSort = Literal[
     "running_capacity_total",
 ]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+INTERRUPT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 JOB_CONTROLS: dict[JobOperation, str] = {
     "pause": "Pause scheduling new tasks. Running tasks can finish.",
     "stop": "Interrupt running tasks and pause the job. Completed tasks are preserved.",
     "start": "Resume scheduling a paused or stopped job without resetting completed tasks.",
     "restart": "Reset all tasks, including completed ones. A paused job stays paused.",
     "delete": "Permanently remove this job. Running tasks stop and post commands may run.",
+    "restart_errors": "Restart only tasks in error (ERR) across this job.",
+    "restart_warnings": "Restart tasks with warnings (WRN), including completed tasks.",
+    "restart_running": "Interrupt and requeue currently running tasks (RUN) across this job.",
+    "restart_skipped": "Requeue skipped tasks (SKP) across this job.",
+    "restart_done": "Requeue completed tasks (DON), excluding skipped tasks.",
+    "restart_pause": "Reset all tasks, including completed ones, and pause the job.",
+    "reset_trying_next_tasks": "Clear the entire job's list of tasks to try next.",
+}
+TASK_CONTROLS: dict[TaskOperation, tuple[str, str]] = {
+    "restart": ("restart_tasks", "Requeue selected tasks, even if running or completed."),
+    "skip": ("skip_tasks", "Mark unfinished tasks skipped and done, interrupting running work."),
+    "suspend": ("suspend_tasks", "Suspend ready, running or skipped tasks. Running work stops."),
+    "continue": ("continue_tasks", "Return suspended tasks to the ready queue."),
+    "done": ("mark_tasks_done", "Mark tasks done without rendering. This may unblock dependents."),
+    "trynext": ("try_tasks_next", "Append tasks to the list to try next. Scheduling rules apply."),
 }
 
 
 def register_job_control(mcp: FastMCP, client: AfanasyClient, operation: JobOperation) -> None:
     # Bind the operation here so callers cannot supply arbitrary Afanasy actions.
     @mcp.tool(
-        name=f"{operation}_job",
+        name=f"{operation}_job"
+        if operation in ("pause", "stop", "start", "restart", "delete")
+        else operation,
         description=(
             f"{JOB_CONTROLS[operation]} Only for the current OS user's own job. "
             "Use id and serial from the same list_jobs or get_job result. "
@@ -58,15 +81,34 @@ def register_job_control(mcp: FastMCP, client: AfanasyClient, operation: JobOper
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
-            destructiveHint=operation in ("stop", "restart", "delete"),
+            destructiveHint=operation not in ("pause", "start"),
             idempotentHint=operation in ("pause", "start"),
         ),
     )
-    async def control(
-        job_id: Annotated[int, Field(strict=True, ge=2, le=2**31 - 1)],
-        serial: Annotated[int, Field(strict=True, gt=0)],
-    ) -> Record:
+    async def control(job_id: JobId, serial: Serial) -> Record:
         return await client.control_job(operation, job_id, serial)
+
+
+def register_task_control(mcp: FastMCP, client: AfanasyClient, operation: TaskOperation) -> None:
+    name, description = TASK_CONTROLS[operation]
+
+    @mcp.tool(
+        name=name,
+        description=(
+            f"{description} Own jobs only. Use job_id and serial from list_jobs and "
+            "zero-based block_id and distinct task_ids from get_job_progress. "
+            "Each task may cover multiple frames. Pass task indices, never frame numbers."
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=operation not in ("continue", "trynext"),
+            idempotentHint=False,
+        ),
+    )
+    async def control(
+        job_id: JobId, serial: Serial, block_id: TaskIndex, task_ids: TaskIds
+    ) -> Record:
+        return await client.control_tasks(operation, job_id, serial, block_id, task_ids)
 
 
 def register_render_controls(mcp: FastMCP, client: AfanasyClient) -> None:
@@ -97,6 +139,24 @@ def register_render_controls(mcp: FastMCP, client: AfanasyClient) -> None:
     async def unpause_render(render_id: RenderId, name: RenderName) -> Record:
         """Remove the pause flag from one render. Preserve its NIMBY mode and owner."""
         return await client.control_render(render_id, name, paused=False)
+
+    @mcp.tool(annotations=write)
+    async def heal_render(render_id: RenderId, name: RenderName) -> Record:
+        """Clear the sick flag (SIC) and recent failure history on one sick render."""
+        return await client.control_render(render_id, name, operation="heal_sick")
+
+    @mcp.tool(annotations=INTERRUPT)
+    async def eject_tasks(render_id: RenderId, name: RenderName) -> Record:
+        """Interrupt all users' tasks on one render. New tasks may start immediately."""
+        return await client.control_render(render_id, name, operation="eject_tasks")
+
+    @mcp.tool(annotations=INTERRUPT)
+    async def eject_tasks_keep_my(render_id: RenderId, name: RenderName) -> Record:
+        """Eject other users' tasks on one render. Keep tasks matching the local OS login.
+
+        The render's assigned user does not determine which tasks stay. Scheduling continues.
+        """
+        return await client.control_render(render_id, name, operation="eject_tasks_keep_my")
 
 
 def create_server(client: AfanasyClient) -> FastMCP:
@@ -249,6 +309,24 @@ def create_server(client: AfanasyClient) -> FastMCP:
         """Read job history, newest entries first. Offset counts entries from the end."""
         data = await client.get("jobs", ids=[job_id], mode="log")
         return {"job_id": job_id, **views.log_entries(data, offset, limit)}
+
+    @mcp.tool(annotations=READ)
+    async def get_error_hosts(
+        job_id: NodeId,
+        block_id: TaskIndex | None = None,
+        task_id: TaskIndex | None = None,
+        offset: Index = 0,
+        limit: Limit = 50,
+    ) -> Record:
+        """List error hosts for the job or one task (provide both block_id and task_id).
+
+        Block and task counts overlap. Avoidance applies only within the indicated scope.
+        """
+        if (block_id is None) != (task_id is None):
+            raise AfanasyError("Supply both block_id and task_id or neither")
+        params = {} if block_id is None else {"block_ids": [block_id], "task_ids": [task_id]}
+        data = await client.get("jobs", ids=[job_id], mode="error_hosts", **params)
+        return views.error_hosts(data, job_id, block_id, task_id, offset, limit)
 
     @mcp.tool(annotations=READ)
     async def get_task_output(
@@ -466,6 +544,19 @@ def create_server(client: AfanasyClient) -> FastMCP:
     if client.settings.read_only is False:
         for operation in JOB_CONTROLS:
             register_job_control(mcp, client, operation)
+        for task_operation in TASK_CONTROLS:
+            register_task_control(mcp, client, task_operation)
+
+        @mcp.tool(annotations=INTERRUPT)
+        async def reset_error_hosts(
+            job_id: JobId, serial: Serial, block_id: TaskIndex | None = None
+        ) -> Record:
+            """Clear error host history for your entire job or one zero-based block.
+
+            Includes task-level history. Failed tasks stay failed until restarted separately.
+            """
+            return await client.control_job("reset_error_hosts", job_id, serial, block_id=block_id)
+
         register_render_controls(mcp, client)
 
     return mcp

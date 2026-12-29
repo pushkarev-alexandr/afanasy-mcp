@@ -1,5 +1,6 @@
 """Compact monitoring data for MCP. Keep commands and job environments out of results."""
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 
@@ -194,6 +195,67 @@ def log_entries(data: Record, offset: int, limit: int) -> Record:
         raise AfanasyError("Missing log in Afanasy response")
     lines = ({"text": line} for line in reversed(message["list"]))
     return page("entries", lines, offset, limit)
+
+
+def error_hosts(
+    data: Record, job_id: int, block_id: int | None, task_id: int | None, offset: int, limit: int
+) -> Record:
+    # CGRU sends a list of report lines for jobs and newline-separated text for tasks.
+    block_name = None
+    if task_id is None:
+        message = data.get("message")
+        if not isinstance(message, dict) or message.get("type") != "error_hosts":
+            raise AfanasyError("Expected a job error host report")
+        lines = message.get("list")
+        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+            raise AfanasyError("Missing job error host report")
+    else:
+        task = data.get("task")
+        if (
+            not isinstance(task, dict)
+            or task.get("type") != "TErrorHosts"
+            or not isinstance(task.get("data"), str)
+        ):
+            raise AfanasyError("Missing task error host report")
+        block_name = task.get("block_name")
+        lines = task["data"].splitlines()
+    rows = _error_host_rows(lines, block_id, block_name, task_id)
+    return {
+        "job_id": job_id,
+        "block_id": block_id,
+        "task_id": task_id,
+        **page("error_hosts", rows, offset, limit),
+    }
+
+
+def _error_host_rows(
+    lines: list[str], block_id: int | None, block_name: str | None, task_id: int | None
+) -> Iterable[Record]:
+    # Block::v_getErrorHostsList emits one header for every block, even empty ones.
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if match := re.fullmatch(r"Block\['(.*)'\] error hosts:", line):
+            block_id = 0 if block_id is None else block_id + 1
+            block_name = match[1]
+            task_id = None
+            continue
+        if match := re.fullmatch(r"Task\[(\d+)\] error hosts:", line):
+            task_id = int(match[1])
+            continue
+        row = {"block_id": block_id, "block_name": block_name, "task_id": task_id}
+        if match := re.fullmatch(r"(.+): (\d+) at (.+?)( - ! AVOIDING !)?", line):
+            row.update(
+                host=match[1],
+                errors=int(match[2]),
+                last_error_text=match[3],
+                avoiding=bool(match[4]),
+            )
+        else:
+            # Preserve unknown report formats for inspection.
+            row["text"] = line
+        yield row
 
 
 def job_summary(job: Record) -> Record:

@@ -11,9 +11,21 @@ ACK = {"info": {"kind": "log", "text": "Action processed."}}
 
 async def test_render_tools_registered_in_write_mode(api):
     tools = await api.list_tools()
-    assert len(tools) == 25
-    controls = {t.name: t for t in tools if not t.annotations.readOnlyHint and "render" in t.name}
-    assert set(controls) == {"set_render_mode", "set_render_user", "pause_render", "unpause_render"}
+    assert len(tools) == 43
+    controls = {
+        t.name: t
+        for t in tools
+        if "render_id" in t.inputSchema["properties"] and not t.annotations.readOnlyHint
+    }
+    assert set(controls) == {
+        "set_render_mode",
+        "set_render_user",
+        "pause_render",
+        "unpause_render",
+        "heal_render",
+        "eject_tasks",
+        "eject_tasks_keep_my",
+    }
     for tool in controls.values():
         assert set(TARGET) <= set(tool.inputSchema["required"])
 
@@ -26,6 +38,9 @@ async def test_render_tools_registered_in_write_mode(api):
         {"paused": True},
         {"paused": False},
         {"mode": "nimby", "user": "alex"},
+        {"operation": "heal_sick"},
+        {"operation": "eject_tasks"},
+        {"operation": "eject_tasks_keep_my"},
     ],
 )
 async def test_read_only_blocks_render_changes(offline, change):
@@ -158,3 +173,65 @@ async def test_list_renders_by_user_and_mode(invoke, request_get):
         node = page["renders"][0]
         assert node["id"] == expected and node["mode"] == mode
         assert node["paused"] == (expected != 8)
+
+
+@pytest.mark.parametrize(
+    ("tool", "operation", "after", "verified"),
+    [
+        ("heal_render", "heal_sick", {"state": "ONL RUN"}, True),
+        ("heal_render", "heal_sick", {"state": "ONL SIC"}, False),
+        ("eject_tasks", "eject_tasks", {"state": "ONL"}, True),
+        ("eject_tasks", "eject_tasks", {"state": "ONL RUN"}, False),
+        (
+            "eject_tasks_keep_my",
+            "eject_tasks_keep_my",
+            {"state": "ONL RUN", "tasks": [{"user_name": "artist"}]},
+            True,
+        ),
+        (
+            "eject_tasks_keep_my",
+            "eject_tasks_keep_my",
+            {"state": "ONL RUN", "tasks": [{"user_name": "other"}]},
+            False,
+        ),
+    ],
+)
+async def test_render_operation_and_verification(api, offline, tool, operation, after, verified):
+    sent, replies = offline
+    before = {**NODE, "state": "ONL RUN SIC", "tasks": [{"user_name": "other"}]}
+    replies.extend([{"renders": [before]}, ACK, {"renders": [{**NODE, **after}]}])
+    _, result = await api.call_tool(tool, TARGET)
+    assert result["acknowledged"] and result["verified"] is verified
+    assert sent == [
+        GET,
+        {
+            "action": {
+                "type": "renders",
+                "ids": [7],
+                "user_name": "artist",
+                "host_name": "test-pc",
+                "operation": {"type": operation},
+            }
+        },
+        GET,
+    ]
+    if tool == "eject_tasks_keep_my":
+        assert result["kept_user"] == "artist"
+
+
+@pytest.mark.parametrize("tool", ["heal_render", "eject_tasks", "eject_tasks_keep_my"])
+async def test_locked_render_rejects_operations(api, offline, tool):
+    sent, replies = offline
+    replies.append({"renders": [{**NODE, "locked": True}]})
+    with pytest.raises(ToolError, match="locked"):
+        await api.call_tool(tool, TARGET)
+    assert sent == [GET]
+
+
+@pytest.mark.parametrize(
+    "change", [{"operation": "reboot"}, {"operation": "eject_tasks", "paused": True}]
+)
+async def test_unsupported_render_operations(offline, change):
+    with pytest.raises(AfanasyError, match="operation"):
+        await AfanasyClient(Settings(read_only=False)).control_render(**TARGET, **change)
+    assert not offline[0]

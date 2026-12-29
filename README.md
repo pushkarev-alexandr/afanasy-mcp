@@ -52,7 +52,7 @@ uv run --locked --env-file .env afanasy-mcp
 
 ## Enable controls
 
-The default configuration exposes 16 monitoring tools. Set `"AFANASY_READ_ONLY": "false"` in the MCP client's `env` and restart the MCP process to enable five job controls and four render controls (25 tools in total). These operations use Afanasy's standard JSON `action` requests. No Afanasy monitor registration or farm restart is required.
+The default configuration exposes 17 monitoring tools. Set `"AFANASY_READ_ONLY": "false"` in the MCP client's `env` and restart the MCP process to enable 13 job controls, six task controls and seven render controls (43 tools in total). These operations use Afanasy's standard JSON `action` requests. No Afanasy monitor registration or farm restart is required.
 
 ### Render node control
 
@@ -64,8 +64,13 @@ The default configuration exposes 16 monitoring tools. Set `"AFANASY_READ_ONLY":
 | `set_render_user` | Set the Afanasy owner used by `nimby`. Preserve the current mode and pause flag. |
 | `pause_render` | Pause scheduling on the node. Running tasks can finish. |
 | `unpause_render` | Clear the pause flag. Preserve the current mode and owner. |
+| `heal_render` | Clear the sick flag and recent failure history on a sick node. Find affected nodes with `list_renders(state="SIC")`. |
+| `eject_tasks` | Interrupt all tasks on this node, including other users' tasks. |
+| `eject_tasks_keep_my` | Interrupt tasks on this node except those owned by the lowercase OS login running the MCP process. |
 
-The mode is case-sensitive. `NIMBY` blocks new tasks for all users. `nimby` allows only the assigned user's tasks. `free` clears both restrictions. The pause flag is independent, so a node can be both `free` and paused. None of these tools ejects running tasks.
+The mode is case-sensitive. `NIMBY` blocks new tasks for all users. `nimby` allows only the assigned user's tasks. `free` clears both restrictions. The pause flag is independent, so a node can be both `free` and paused. Changing mode, owner or pause leaves running tasks alone.
+
+**Ejection can interrupt other people's work.** Both eject tools act on the node's current workload and leave scheduling enabled if it was enabled. New work can arrive immediately. To keep a machine idle, pause it before ejecting tasks. For `eject_tasks_keep_my`, the assigned render owner has no effect on which tasks stay. A custom CGRU login can differ from your OS account, so check the task usernames first.
 
 For example, to assign `node-07` to `artist` and enable owner-only scheduling in one action, use the following call after checking the ID and username.
 
@@ -75,7 +80,7 @@ set_render_mode(render_id=7, name="node-07", mode="nimby", user="artist")
 
 Use the exact Afanasy login. The server accepts a username directly, so check the spelling with `list_users`. Changing this field does not change the OS login. Use `list_renders(user="artist", mode="nimby")` to find nodes assigned to that user in owner-only mode.
 
-The client sends one action and reads back the node. `acknowledged` means Afanasy accepted the request. `verified` indicates whether the observed fields match the requested changes. If verification fails or the connection drops, check `list_renders` before retrying.
+The client sends one action and reads back the node. `acknowledged` means Afanasy accepted the request. `verified` indicates whether the observed fields match the requested changes. For ejection this checks whether any targeted users' tasks remain visible at readback. Tasks may still be stopping or new tasks may already have started. If verification fails or the connection drops, check `list_renders` before retrying.
 
 ### Job control
 
@@ -86,6 +91,14 @@ The client sends one action and reads back the node. `acknowledged` means Afanas
 | `start_job` | Resumes scheduling a paused or stopped job, subject to dependencies and resource limits. |
 | `restart_job` | Resets all tasks, including completed tasks. If the job was paused, use `start_job` to resume it. |
 | `delete_job` | Permanently removes the job. Running tasks stop and Afanasy may execute configured post commands. |
+| `reset_error_hosts` | Clears host error history for all blocks and their tasks. Supply `block_id` to limit the reset to one block and its tasks. |
+| `restart_errors` | Requeues failed tasks (`ERR`). |
+| `restart_warnings` | Requeues tasks with warnings (`WRN`), including completed tasks with warnings. |
+| `restart_running` | Interrupts and requeues running tasks (`RUN`). |
+| `restart_skipped` | Requeues skipped tasks (`SKP`). |
+| `restart_done` | Requeues completed tasks (`DON`), excluding skipped tasks. |
+| `restart_pause` | Resets all tasks and pauses the job in a single action. |
+| `reset_trying_next_tasks` | Clears the job's entire list of tasks to try next. |
 
 Each tool targets one existing job. Obtain `id` and `serial` from the same `list_jobs` or `get_job` result. For example, if the job has `id=42` and `serial=7310`, call `pause_job(job_id=42, serial=7310)`. The serial protects against stale IDs that Afanasy has reassigned.
 
@@ -94,6 +107,21 @@ The MCP server identifies the current user from the OS account running the proce
 **Ownership checks run in the MCP process.** Run each instance under its user's own OS account. Immediately before sending an action, the client fetches the job again and checks its owner and serial. CGRU 3.4.1 applies the action by ID in a separate request. A change of ownership or ID reuse between these requests cannot be ruled out by the client alone.
 
 An `acknowledged` response means Afanasy processed the request. Stopping tasks and removing a job can take time. If a request times out, check the job state before deciding whether to retry. The client never retries an action automatically.
+
+### Selected tasks
+
+The same job ownership, lock and serial checks apply to task controls. Use `get_job_progress` to find the zero-based `block_id` and `task_id` values. Each call accepts a non-empty list of distinct `task_ids` from one block. The client checks every index before sending a single action. Afanasy applies the operation to eligible tasks based on their state at execution time.
+
+| Tool | Effect |
+| --- | --- |
+| `restart_tasks` | Requeue selected tasks, including running or completed tasks. |
+| `skip_tasks` | Mark unfinished tasks skipped and done. Running work stops. |
+| `suspend_tasks` | Suspend ready, running or skipped tasks. Running work stops. |
+| `continue_tasks` | Return suspended tasks to the ready queue. |
+| `mark_tasks_done` | Mark tasks complete without waiting for output. Dependent work may start with missing files. |
+| `try_tasks_next` | Append selected tasks to the job's list of tasks to try next. Dependencies and scheduling limits still apply. |
+
+For example, `restart_tasks(job_id=42, serial=7310, block_id=0, task_ids=[2, 5])` requeues the third and sixth tasks of the first block. **Task IDs can differ from frame numbers.** Check the frame ranges first. Each selected task reruns its entire range.
 
 ## Monitoring tools
 
@@ -107,6 +135,7 @@ An `acknowledged` response means Afanasy processed the request. Stopping tasks a
 | `get_job` | Job settings, scheduling limits, blocks, and counters for a given `job_id` |
 | `get_job_progress` | Block and task states for a given `job_id`, with frame ranges for numeric blocks. Supports `block_id` and `state` filters. |
 | `get_job_log` | Job log entries for a given `job_id`, newest first |
+| `get_error_hosts` | Host failures and avoidance for a job or a specific task. Supply both `block_id` and `task_id` for one task. |
 | `get_task_output` | Saved output for a given `job_id`, `block_id`, `task_id`, and attempt `number` |
 | `list_renders` | Render nodes, scheduling modes, pause flags, and tasks, filtered by `name`, `pool`, `state`, `user`, and `mode` |
 | `get_render_resources` | CPU, RAM, GPU, disk, and network metrics by `render_id` or `name`. Offline nodes return `null` for `host_resources`. |
@@ -172,6 +201,11 @@ The `name` filter matches a substring regardless of case. The `user`, `pool`, an
 | `RUN` | Running | Busy |
 | `DON` | Done | — |
 | `ERR` | Error | — |
+| `WRN` | Warning | — |
+| `SKP` | Skipped task | — |
+| `SUS` | Suspended task | — |
+| `TRY` | Task to try next | — |
+| `SIC` | — | Sick |
 | `OFF` | Paused | Offline |
 | `ONL` | — | Online |
 | `PAU` | — | Paused |
@@ -191,6 +225,11 @@ The MCP server fetches fresh data on each call, then filters and paginates it lo
 1. Call `list_jobs(state="ERR")` and find the job's `id`.
 2. Pass that ID as `job_id` to `get_job_progress` with `state="ERR"`. The filter applies to individual tasks. Block summaries still include all tasks in each block.
 3. Call `get_task_output` with the same `job_id` and the returned `block_id` and `task_id`. Both indices start at zero. The task index can differ from the frame number.
+4. Inspect `get_error_hosts(job_id=42)` for the whole job or `get_error_hosts(job_id=42, block_id=0, task_id=2)` for one task. Replace the example IDs with the values from the previous steps.
+
+Rows with `task_id=null` describe block totals. Task rows can include the same failures, so avoid adding the two counts together. The `avoiding` flag applies to that block or task. `last_error_text` preserves Afanasy's formatted time. Unrecognized report lines appear in `text`.
+
+After fixing the cause, use `reset_error_hosts(job_id=42, serial=7310, block_id=0)` to clear just the first block's host history. Omit `block_id` to clear the whole job. Failed tasks remain failed. Use `restart_errors(job_id=42, serial=7310)` to requeue failures across the job or `restart_tasks` for a specific selection. A separate `heal_render` is needed to clear a machine's `SIC` flag.
 
 Attempts start at 1. The default `number=0` requests the latest attempt. If a task is running, you can request saved output from a previous attempt. Live output requires an Afanasy monitor and is unavailable in this version.
 

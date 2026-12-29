@@ -8,6 +8,16 @@ from pydantic import ValidationError
 from afanasy_mcp.client import AfanasyClient, AfanasyError, Settings, current_user
 
 OPERATIONS = ("pause", "stop", "start", "restart", "delete")
+EXTRA_OPERATIONS = (
+    "restart_errors",
+    "restart_warnings",
+    "restart_running",
+    "restart_skipped",
+    "restart_done",
+    "restart_pause",
+    "reset_trying_next_tasks",
+    "reset_error_hosts",
+)
 JOB = {"id": 8, "serial": 172, "user_name": "artist"}
 ARGS = {"job_id": 8, "serial": 172}
 ACK = {"info": {"kind": "log", "text": "Action processed."}}
@@ -26,11 +36,12 @@ async def test_controls_registered_only_in_write_mode(api):
         )
 
 
-@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("operation", OPERATIONS + EXTRA_OPERATIONS)
 async def test_only_one_specific_action_after_owner_check(api, offline, operation):
     sent, replies = offline
     replies.extend([{"jobs": [JOB]}, ACK])
-    _, result = await api.call_tool(f"{operation}_job", ARGS)
+    tool = f"{operation}_job" if operation in OPERATIONS else operation
+    _, result = await api.call_tool(tool, ARGS)
     assert result["acknowledged"] and result["operation"] == operation
     assert sent == [
         {"get": {"type": "jobs", "ids": [8]}},
@@ -46,7 +57,7 @@ async def test_only_one_specific_action_after_owner_check(api, offline, operatio
     ]
 
 
-@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("operation", OPERATIONS + EXTRA_OPERATIONS)
 async def test_read_only_rejects_direct_client_calls(operation, monkeypatch):
     connect = AsyncMock()
     monkeypatch.setattr(asyncio, "open_connection", connect)
@@ -80,13 +91,14 @@ def test_os_account_ignores_environment_overrides(monkeypatch):
     assert current_user() == owner == owner.lower()
 
 
-@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("operation", OPERATIONS + EXTRA_OPERATIONS)
 async def test_cannot_override_owner_or_reuse_previous_check(api, offline, operation):
     sent, replies = offline
     replies.extend([{"jobs": [JOB]}, ACK, {"jobs": [{**JOB, "user_name": "other"}]}])
     await api.call_tool("pause_job", ARGS)
     with pytest.raises(ToolError, match="current OS user"):
-        await api.call_tool(f"{operation}_job", ARGS)
+        tool = f"{operation}_job" if operation in OPERATIONS else operation
+        await api.call_tool(tool, ARGS)
     assert len(sent) == 3 and "get" in sent[-1]
 
 
@@ -131,7 +143,7 @@ async def test_invalid_args_never_reach_farm(api, offline, args):
 async def test_unknown_action_never_reaches_farm(offline):
     client = AfanasyClient(Settings(read_only=False))
     with pytest.raises(AfanasyError, match="Unsupported"):
-        await client.control_job("restart_errors", **ARGS)
+        await client.control_job("append_blocks", **ARGS)
     assert not offline[0]
 
 
