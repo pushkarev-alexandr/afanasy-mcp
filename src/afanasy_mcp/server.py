@@ -1,4 +1,4 @@
-"""Afanasy monitoring and optional job controls over MCP stdio."""
+"""Afanasy monitoring and optional job and render controls over MCP stdio."""
 
 from typing import Annotated, Literal
 
@@ -7,9 +7,19 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import views
-from .client import AfanasyClient, AfanasyError, JobOperation, Record, Settings
+from .client import (
+    AfanasyClient,
+    AfanasyError,
+    JobOperation,
+    Record,
+    RenderMode,
+    Settings,
+    render_mode,
+)
 
 NodeId = Annotated[int, Field(ge=1, le=2**31 - 1)]
+RenderId = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
+RenderName = Annotated[str, Field(min_length=1, description="Exact name from list_renders")]
 BranchPath = Annotated[
     str, Field(pattern=r"^/(?:[^/]+(?:/[^/]+)*)?$", description="Case-sensitive Afanasy path")
 ]
@@ -57,6 +67,36 @@ def register_job_control(mcp: FastMCP, client: AfanasyClient, operation: JobOper
         serial: Annotated[int, Field(strict=True, gt=0)],
     ) -> Record:
         return await client.control_job(operation, job_id, serial)
+
+
+def register_render_controls(mcp: FastMCP, client: AfanasyClient) -> None:
+    write = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
+
+    @mcp.tool(annotations=write)
+    async def set_render_mode(
+        render_id: RenderId, name: RenderName, mode: RenderMode, user: UserName | None = None
+    ) -> Record:
+        """Set scheduling for one render. Use its ID and exact name from list_renders.
+
+        NIMBY blocks new tasks, nimby accepts the owner's tasks, free clears both restrictions.
+        Only nimby accepts an optional user to assign in the same action. Pause is unchanged.
+        """
+        return await client.control_render(render_id, name, mode=mode, user=user)
+
+    @mcp.tool(annotations=write)
+    async def set_render_user(render_id: RenderId, name: RenderName, user: UserName) -> Record:
+        """Assign the Afanasy owner used by nimby. Leave mode and pause unchanged."""
+        return await client.control_render(render_id, name, user=user)
+
+    @mcp.tool(annotations=write)
+    async def pause_render(render_id: RenderId, name: RenderName) -> Record:
+        """Pause scheduling on one render. Running tasks can finish. Preserve its NIMBY mode."""
+        return await client.control_render(render_id, name, paused=True)
+
+    @mcp.tool(annotations=write)
+    async def unpause_render(render_id: RenderId, name: RenderName) -> Record:
+        """Remove the pause flag from one render. Preserve its NIMBY mode and owner."""
+        return await client.control_render(render_id, name, paused=False)
 
 
 def create_server(client: AfanasyClient) -> FastMCP:
@@ -274,13 +314,15 @@ def create_server(client: AfanasyClient) -> FastMCP:
         name: str | None = None,
         pool: str | None = None,
         state: str | None = None,
+        user: UserName | None = None,
+        mode: RenderMode | None = None,
         offset: Index = 0,
         limit: Limit = 25,
     ) -> Record:
-        """List hosts and their tasks by name substring, exact pool or one case-sensitive flag.
+        """List hosts and tasks by name substring, exact pool, owner, mode or state flag.
 
         ONL = online, OFF = offline, RUN = busy, PAU = paused, SIC = sick.
-        NBY blocks all users, NbY allows only the owner.
+        NBY blocks all users, NbY allows only the owner. Free nodes can still be paused.
         """
         renders = await client.rows("renders")
         rows = (
@@ -288,6 +330,8 @@ def create_server(client: AfanasyClient) -> FastMCP:
             for r in renders
             if views.matches_name(r["name"], name)
             and (pool is None or r.get("pool") == pool)
+            and (user is None or r.get("user_name") == user)
+            and (mode is None or render_mode(r) == mode)
             and views.matches_state(r, state)
         )
         return views.page("renders", rows, offset, limit)
@@ -422,6 +466,7 @@ def create_server(client: AfanasyClient) -> FastMCP:
     if client.settings.read_only is False:
         for operation in JOB_CONTROLS:
             register_job_control(mcp, client, operation)
+        register_render_controls(mcp, client)
 
     return mcp
 

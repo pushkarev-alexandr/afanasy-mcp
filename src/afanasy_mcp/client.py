@@ -13,6 +13,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 Record = dict[str, Any]
 Collection = Literal["jobs", "renders", "pools", "users", "branches"]
 JobOperation = Literal["pause", "stop", "start", "restart", "delete"]
+RenderMode = Literal["NIMBY", "nimby", "free"]
 # CGRU libafanasy/msg.cpp: Msg::SizeBufferLimit minus Msg::SizeHeader.
 MAX_BODY = (1 << 26) - 12
 
@@ -38,6 +39,18 @@ class Settings(BaseSettings):
 
 class AfanasyError(Exception):
     """An error that can be reported to a tool caller."""
+
+
+def render_mode(render: Record) -> RenderMode | None:
+    state = render.get("state")
+    if not isinstance(state, str) or not state.strip():
+        return None
+    flags = state.split()
+    if "NBY" in flags:
+        return "NIMBY"
+    if "NbY" in flags:
+        return "nimby"
+    return "free"
 
 
 def current_user() -> str:
@@ -123,7 +136,7 @@ class AfanasyClient:
         except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
             if sent_action:
                 raise AfanasyError(
-                    "Connection lost. Action outcome unknown. Check job state before retrying."
+                    "Connection lost. Action outcome unknown. Check the target before retrying."
                 ) from exc
             if isinstance(exc, TimeoutError):
                 raise AfanasyError(f"Afanasy query timed out after {cfg.timeout:g}s") from exc
@@ -176,10 +189,7 @@ class AfanasyClient:
             "host_name": host,
             "operation": {"type": operation},
         }
-        response = await self._request({"action": action})
-        info = response.get("info")
-        if not isinstance(info, dict) or info.get("kind") not in ("log", "info"):
-            raise AfanasyError("Unknown action outcome. Check job state before retrying.")
+        info = await self._send_action(action)
         return {
             "job_id": job_id,
             "serial": serial,
@@ -187,6 +197,102 @@ class AfanasyClient:
             "operation": operation,
             "acknowledged": True,
             "message": info.get("text"),
+        }
+
+    async def _send_action(self, action: Record) -> Record:
+        response = await self._request({"action": action})
+        info = response.get("info")
+        if not isinstance(info, dict) or info.get("kind") not in ("log", "info"):
+            raise AfanasyError("Unknown action outcome. Check the target before retrying.")
+        return info
+
+    async def _render(self, render_id: int, name: str) -> Record:
+        rows = await self.rows("renders", ids=[render_id])
+        if len(rows) != 1 or rows[0].get("id") != render_id or rows[0].get("name") != name:
+            raise AfanasyError("Render ID and name do not match. Refresh list_renders.")
+        if render_mode(rows[0]) is None:
+            raise AfanasyError("Missing render state in Afanasy response")
+        return rows[0]
+
+    async def control_render(
+        self,
+        render_id: int,
+        name: str,
+        *,
+        mode: RenderMode | None = None,
+        user: str | None = None,
+        paused: bool | None = None,
+    ) -> Record:
+        if self.settings.read_only is not False:
+            raise AfanasyError("Render control requires AFANASY_READ_ONLY=false")
+        if type(render_id) is not int or not 1 <= render_id < 2**31 or not name.strip():
+            raise AfanasyError("A valid render ID and exact name are required")
+        params: Record = {}
+        if mode is not None:
+            if mode not in get_args(RenderMode):
+                raise AfanasyError("Invalid render mode")
+            # CGRU clears both NIMBY flags when nimby is false. Pause is independent.
+            params["NIMBY" if mode == "NIMBY" else "nimby"] = mode != "free"
+        if user is not None:
+            if mode not in (None, "nimby"):
+                raise AfanasyError("Only nimby can be combined with a user change")
+            # CGRU 3.4.1 writes this field to JSON without escaping it.
+            if (
+                not user
+                or user != user.strip()
+                or not user.isprintable()
+                or re.search(r'["\\]', user)
+            ):
+                raise AfanasyError("Invalid Afanasy username")
+            params["user_name"] = user
+        if paused is not None:
+            if type(paused) is not bool or params:
+                raise AfanasyError("Pause must be changed separately")
+            params["paused"] = paused
+        if not params:
+            raise AfanasyError("No render change requested")
+
+        actor = current_user()
+        host = socket.gethostname()
+        if not host:
+            raise AfanasyError("Cannot identify the local host")
+        render = await self._render(render_id, name)
+        if render.get("locked"):
+            raise AfanasyError("Render is locked")
+        info = await self._send_action(
+            {
+                "type": "renders",
+                "ids": [render_id],
+                "user_name": actor,
+                "host_name": host,
+                "params": params,
+            }
+        )
+        result = {
+            "render_id": render_id,
+            "name": name,
+            "requested": params,
+            "acknowledged": True,
+            "message": info.get("text"),
+        }
+        try:
+            after = await self._render(render_id, name)
+        except AfanasyError as exc:
+            return {**result, "verified": False, "verification_error": str(exc)}
+        state = after["state"].strip()
+        actual_mode = render_mode(after)
+        actual_paused = "PAU" in state.split()
+        return {
+            **result,
+            "state": state,
+            "mode": actual_mode,
+            "user_name": after.get("user_name"),
+            "paused": actual_paused,
+            "verified": (
+                (mode is None or actual_mode == mode)
+                and (user is None or after.get("user_name") == user)
+                and (paused is None or actual_paused == paused)
+            ),
         }
 
     async def user(self, user_id: int | None, user: str | None) -> Record:

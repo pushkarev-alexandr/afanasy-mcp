@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 
-from .client import AfanasyError, Record
+from .client import AfanasyError, Record, render_mode
 
 
 def select(row: Record, fields: str) -> Record:
@@ -297,9 +297,11 @@ def render_summary(render: Record) -> Record:
         **select(
             render,
             "id name pool os user_name capacity_used running_services "
-            "idle_time busy_time time_update annotation",
+            "idle_time busy_time time_update annotation locked",
         ),
         "state": render.get("state", "").strip(),
+        "mode": render_mode(render),
+        "paused": matches_state(render, "PAU"),
         "tasks": [
             select(t, "job_id job_name block_num task_num name user_name service time_start")
             for t in render.get("tasks", [])

@@ -1,6 +1,6 @@
 # afanasy-mcp
 
-An MCP server for monitoring an Afanasy render farm and optionally controlling your own jobs. It uses FastMCP from the Python MCP SDK, communicates with your MCP client over `stdio`, and sends JSON requests directly to Afanasy over TCP. The default configuration is read-only.
+An MCP server for monitoring an Afanasy render farm and optionally controlling your own jobs and individual render nodes. It uses FastMCP from the Python MCP SDK, communicates with your MCP client over `stdio`, and sends JSON requests directly to Afanasy over TCP. The default configuration is read-only.
 
 The machine running the MCP server does not need CGRU installed. The message formats have been tested with CGRU 3.4.1.
 
@@ -40,7 +40,7 @@ The client starts the MCP server and communicates with it over standard input an
 | `AFANASY_HOST` | `127.0.0.1` | Afanasy server hostname or IP address |
 | `AFANASY_PORT` | `51000` | TCP port from 1 to 65535 |
 | `AFANASY_TIMEOUT` | `10` | Timeout per request in seconds. Positive fractional values are supported. |
-| `AFANASY_READ_ONLY` | `true` | Set to `false` to enable controls for the local user's existing jobs. Accepts only `true` or `false` (case-insensitive). |
+| `AFANASY_READ_ONLY` | `true` | Set to `false` to control the local user's existing jobs and any individual render node. Accepts only `true` or `false` (case-insensitive). |
 
 The server reads settings from its process environment. When your MCP client launches the executable directly, set these variables in the client's `env` field.
 
@@ -50,9 +50,34 @@ To start the server manually, copy [`.env.example`](.env.example) to `.env`, set
 uv run --locked --env-file .env afanasy-mcp
 ```
 
-## Job control
+## Enable controls
 
-The default configuration exposes 16 monitoring tools. To enable the five controls below, set `"AFANASY_READ_ONLY": "false"` in the MCP client's `env` and restart the MCP process. These operations use Afanasy's standard JSON `action` requests. No Afanasy monitor registration or farm restart is required.
+The default configuration exposes 16 monitoring tools. Set `"AFANASY_READ_ONLY": "false"` in the MCP client's `env` and restart the MCP process to enable five job controls and four render controls (25 tools in total). These operations use Afanasy's standard JSON `action` requests. No Afanasy monitor registration or farm restart is required.
+
+### Render node control
+
+**Write access covers any render node, regardless of its assigned user.** Each call targets one machine. Use `list_renders` to obtain its `id` and exact, case-sensitive `name`. Pass them as `render_id` and `name`. The client checks both values immediately before sending the action and rejects locked nodes.
+
+| Tool | Effect |
+| --- | --- |
+| `set_render_mode` | Set `mode` to `NIMBY`, `nimby`, or `free`. Only `nimby` accepts an optional `user` in the same action. |
+| `set_render_user` | Set the Afanasy owner used by `nimby`. Preserve the current mode and pause flag. |
+| `pause_render` | Pause scheduling on the node. Running tasks can finish. |
+| `unpause_render` | Clear the pause flag. Preserve the current mode and owner. |
+
+The mode is case-sensitive. `NIMBY` blocks new tasks for all users. `nimby` allows only the assigned user's tasks. `free` clears both restrictions. The pause flag is independent, so a node can be both `free` and paused. None of these tools ejects running tasks.
+
+For example, to assign `node-07` to `artist` and enable owner-only scheduling in one action, use the following call after checking the ID and username.
+
+```python
+set_render_mode(render_id=7, name="node-07", mode="nimby", user="artist")
+```
+
+Use the exact Afanasy login. The server accepts a username directly, so check the spelling with `list_users`. Changing this field does not change the OS login. Use `list_renders(user="artist", mode="nimby")` to find nodes assigned to that user in owner-only mode.
+
+The client sends one action and reads back the node. `acknowledged` means Afanasy accepted the request. `verified` indicates whether the observed fields match the requested changes. If verification fails or the connection drops, check `list_renders` before retrying.
+
+### Job control
 
 | Tool | Effect |
 | --- | --- |
@@ -83,7 +108,7 @@ An `acknowledged` response means Afanasy processed the request. Stopping tasks a
 | `get_job_progress` | Block and task states for a given `job_id`, with frame ranges for numeric blocks. Supports `block_id` and `state` filters. |
 | `get_job_log` | Job log entries for a given `job_id`, newest first |
 | `get_task_output` | Saved output for a given `job_id`, `block_id`, `task_id`, and attempt `number` |
-| `list_renders` | Render nodes and their tasks, filtered by `name`, `pool`, and `state` |
+| `list_renders` | Render nodes, scheduling modes, pause flags, and tasks, filtered by `name`, `pool`, `state`, `user`, and `mode` |
 | `get_render_resources` | CPU, RAM, GPU, disk, and network metrics by `render_id` or `name`. Offline nodes return `null` for `host_resources`. |
 | `list_pools` | Pool hierarchy, limits, and usage, filtered by `name` |
 | `list_users` | Filtered and sorted users with job counts, running tasks, services, capacity, and limits |

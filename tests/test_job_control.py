@@ -1,13 +1,11 @@
 import asyncio
-import json
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import ValidationError
 
 from afanasy_mcp.client import AfanasyClient, AfanasyError, Settings, current_user
-from afanasy_mcp.server import create_server
 
 OPERATIONS = ("pause", "stop", "start", "restart", "delete")
 JOB = {"id": 8, "serial": 172, "user_name": "artist"}
@@ -15,44 +13,11 @@ ARGS = {"job_id": 8, "serial": 172}
 ACK = {"info": {"kind": "log", "text": "Action processed."}}
 
 
-@pytest.fixture
-def offline(monkeypatch):
-    """Capture outgoing TCP frames and provide one scripted reply per connection."""
-    monkeypatch.setattr("afanasy_mcp.client.current_user", lambda: "artist")
-    monkeypatch.setattr("socket.gethostname", lambda: "test-pc")
-    sent = []
-    replies = []
-
-    def capture(frame):
-        header, body = frame.split(b"JSON", 1)
-        assert header == f"AFANASY {len(body)} ".encode()
-        sent.append(json.loads(body))
-
-    async def connect(host, port):
-        reader = asyncio.StreamReader()
-        reply = replies.pop(0)
-        if reply is not None:
-            data = json.dumps(reply).encode()
-            reader.feed_data(f"AFANASY {len(data)} JSON".encode() + data)
-        reader.feed_eof()
-        writer = Mock(spec=asyncio.StreamWriter)
-        writer.write.side_effect = capture
-        return reader, writer
-
-    monkeypatch.setattr(asyncio, "open_connection", connect)
-    return sent, replies
-
-
-@pytest.fixture
-def api(offline, monkeypatch):
-    monkeypatch.setenv("AFANASY_READ_ONLY", "false")
-    return create_server(AfanasyClient(Settings()))
-
-
 async def test_controls_registered_only_in_write_mode(api):
     tools = await api.list_tools()
-    controls = {t.name: t for t in tools if not t.annotations.readOnlyHint}
-    assert len(tools) == 21
+    controls = {
+        t.name: t for t in tools if t.name.endswith("_job") and not t.annotations.readOnlyHint
+    }
     assert set(controls) == {f"{op}_job" for op in OPERATIONS}
     for name, tool in controls.items():
         assert set(tool.inputSchema["properties"]) == set(tool.inputSchema["required"]) == set(ARGS)
